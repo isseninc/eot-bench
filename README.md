@@ -144,7 +144,8 @@ See [Evaluation Model](#evaluation-model) for the full methodology.
 - Batch and streaming adapter interfaces for local models and provider APIs,
   with reference adapters for LiveKit Turn Detector v1.1 / v1.1-mini, Deepgram Flux,
   AssemblyAI, Cartesia Ink 2, Gradium, JoinIn AI Baton, Soniox, OpenAI GPT
-  Realtime, SmartTurn, ultraVAD, VAP, p99lab turn-1 / turn-1-mini, and Inworld SAVA.
+  Realtime, SmartTurn, ultraVAD, VAP, p99lab turn-1 / turn-1-mini, Inworld SAVA,
+  and ISSEN-EOT.
 - Reproducible prediction artifacts, policy-sweep metrics, Pareto frontiers,
   operating-point tables, and multilingual heatmaps committed under `output/`.
 - CLI commands for running a new adapter against one language or every supported
@@ -299,7 +300,7 @@ python -m pip install -e ".[dev]"
 Runtime dependencies cover the core harness, Hugging Face dataset I/O, the
 Modal runner, plotting, and the Deepgram streaming client. `requirements.txt`
 mirrors those runtime dependencies for environments that prefer requirements
-files. The local LiveKit, Smart Turn, UltraVAD, VAP, p99lab, and Inworld SAVA model adapters import heavier
+files. The local LiveKit, Smart Turn, UltraVAD, VAP, p99lab, Inworld SAVA, and ISSEN-EOT model adapters import heavier
 model runtimes lazily, such as `livekit-local-inference`, `transformers`,
 `onnxruntime`, `torch`, and `torchaudio`. Install those separately for local
 model runs, or use the Modal runner presets, which build images with the needed
@@ -659,6 +660,8 @@ Built-in adapter examples:
 - `eot_harness.p99lab_turn_adapter:P99LabTurn1Adapter`
 - `eot_harness.p99lab_turn_adapter:P99LabTurn1MiniAdapter`
 - `eot_harness.inworld_sava_adapter:InworldSavaAdapter`
+- `eot_harness.issen_eot_adapter:IssenEotAdapter`
+- `eot_harness.issen_eot_adapter:IssenEotAudioOnlyAdapter`
 
 Streaming STT adapters produce `p_eot` from the provider's native endpointing
 surface. Deepgram Flux and AssemblyAI expose confidence-style scores. Soniox,
@@ -696,6 +699,9 @@ the open-weight p99lab models; see [p99lab turn-1 and turn-1-mini](#p99lab-turn-
 `InworldSavaAdapter` scores each turn with the open-weight Inworld SAVA
 model; see [Inworld SAVA](#inworld-sava).
 
+`IssenEotAdapter` and `IssenEotAudioOnlyAdapter` score each prediction with
+the open-weight ISSEN-EOT model; see [ISSEN-EOT](#issen-eot).
+
 `LiveKitTurnDetectorAdapter` is a streaming adapter that scores each turn
 with the LiveKit Turn Detector v1.1 cloud model (`turn-detector-v1` in the SDK) over the
 agent-gateway EOT websocket, with the prior assistant message as context;
@@ -718,9 +724,10 @@ The LiveKit text adapters in `eot_harness.livekit_text_adapter` are deprecated a
 kept only for old comparisons.
 
 Text fields are model-specific requirements, not global schema requirements.
-UltraVAD, JoinIn AI Baton, and LiveKit Turn Detector v1.1 consume previous
-assistant text when `messages` is present. Deprecated
-LiveKit text adapters need transcript text from `words` and/or `messages`.
+UltraVAD, JoinIn AI Baton, LiveKit Turn Detector v1.1, p99lab turn-1, and
+ISSEN-EOT consume previous assistant text when `messages` is present.
+Deprecated LiveKit text adapters need transcript text from `words` and/or
+`messages`.
 
 </details>
 
@@ -873,6 +880,53 @@ otherwise inference runs on the CPU. Use `--name all` to evaluate all benchmark
 languages. To run without downloads, pass a local weights file as `model_id`
 with `revision=None` in the adapter constructor.
 
+### ISSEN-EOT
+
+`IssenEotAdapter` scores with
+[`isseninc/issen-eot`](https://huggingface.co/isseninc/issen-eot), a
+1.7B-parameter multilingual end-of-turn model built on `Qwen/Qwen3-ASR-1.7B`
+(Apache-2.0). It supports all 14 benchmark languages and processes up to 15
+seconds of 16 kHz mono audio together with the last assistant message from
+`messages` in a single forward pass, never reading the words of the turn under
+judgement. `IssenEotAudioOnlyAdapter` (or `IssenEotAdapter(use_context=False)`)
+runs the same model without agent text context.
+
+Neither adapter sets a fixed `score_point`: continuous `sigmoid(logit)`
+probabilities are returned directly so the harness sweeps thresholds, action
+delays, and timeouts over the full score trace. The adapter pins the Hugging
+Face revision of the weights it loads and keeps `compile_layers=False` (in
+PyTorch 2.6, per-layer `torch.compile` can corrupt `register_forward_hook`
+mid-layer acoustic taps and shift finished-turn logits downward). Merged BF16
+weights use ~4.14 GB VRAM (~45 ms p50 on an NVIDIA L4).
+
+Install the model dependencies and run predictions:
+
+```bash
+python -m pip install "torch>=2.5.0" transformers==4.57.6 "peft>=0.14.0"
+python -m pip install --no-deps qwen-asr==0.0.6
+
+eot-harness predict \
+  --path livekit/eot-bench-data \
+  --name all \
+  --split validation \
+  --revision ae834af9e9bddf73d1f550c190aaeb99bf31f523 \
+  --adapter eot_harness.issen_eot_adapter:IssenEotAdapter \
+  --batch-size 64 \
+  --output-dir output
+```
+
+`qwen-asr` is installed without its dependencies because only its model code is
+needed. To run audio-only, pass
+`--adapter eot_harness.issen_eot_adapter:IssenEotAudioOnlyAdapter`. To run
+without downloads, pass a local checkpoint directory as `model_id` with
+`revision=None` in the adapter constructor. The Modal `issen_eot` preset builds
+an L4 GPU image with these packages:
+
+```bash
+modal run eot_harness.modal_runner::run_predict \
+  --config-json '{"path":"livekit/eot-bench-data","name":"all","split":"validation","revision":"ae834af9e9bddf73d1f550c190aaeb99bf31f523","adapter":"eot_harness.issen_eot_adapter:IssenEotAdapter","batch_size":64,"modal_preset":"issen_eot"}'
+```
+
 <details>
 <summary><b>Modal Batch Prediction</b></summary>
 
@@ -886,7 +940,7 @@ modal run eot_harness.modal_runner::run_predict \
 The Modal runner writes the same `predictions.parquet` and `manifest.json` as
 local `predict`, including the same span-set/model-run directory layout under
 `--output-dir`, which defaults to `output`. Supported presets are `default`,
-`audio`, `ultravad`, `vap`, and `p99lab`; choose one with `--preset` or by adding
+`audio`, `ultravad`, `vap`, `p99lab`, and `issen_eot`; choose one with `--preset` or by adding
 `"modal_preset": "audio"` to the config JSON.
 
 Run VAP on an L4 GPU with its own dependency image:
