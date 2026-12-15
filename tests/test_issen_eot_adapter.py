@@ -11,7 +11,11 @@ import numpy as np
 import pytest
 
 from eot_harness import issen_eot_adapter
-from eot_harness.issen_eot_adapter import IssenEotAdapter, IssenEotAudioOnlyAdapter
+from eot_harness.issen_eot_adapter import (
+    IssenEotAdapter,
+    IssenEotAudioOnlyAdapter,
+    IssenEotStreamingAdapter,
+)
 from eot_harness.languages import BENCHMARK_LANGUAGES
 
 
@@ -64,12 +68,12 @@ def _item(
     return {"audio": {"array": array, "sampling_rate": sample_rate}, "messages": messages or []}
 
 
-def test_adapter_reads_only_last_assistant_message_and_returns_continuous_probs(
+def test_adapter_reads_prior_exchanges_and_isolates_each_prefix(
     fake_predictor: _FakePredictor,
 ) -> None:
     adapter = IssenEotAdapter()
     assert adapter.display_name == "ISSEN-EOT"
-    assert adapter.adapter_id == f"isseninc/issen-eot-{issen_eot_adapter.DEFAULT_REVISION}"
+    assert adapter.adapter_id == f"isseninc/issen-eot-{issen_eot_adapter.DEFAULT_REVISION}-isolated"
     assert adapter.max_audio_sec == 15.0
     assert getattr(adapter, "score_point", None) is None
 
@@ -90,16 +94,18 @@ def test_adapter_reads_only_last_assistant_message_and_returns_continuous_probs(
 
     expected = [1.0 / (1.0 + math.exp(-z)) for z in (0.0, 1.0, 2.0)]
     assert scores == pytest.approx(expected)
-    assert len(fake_predictor.calls) == 1
-    call = fake_predictor.calls[0]
-    assert call["assistant_prompts"] == ["What is your phone number?", "", ""]
-    assert call["partial_transcripts"] == ["", "", ""]
-    assert call["histories"] == [[], [], []]
-    assert call["srs"] == [16_000, 16_000, 16_000]
-    assert call["silences_s"] == [0.3, 0.3, 0.3]
-    assert call["turn_durs_s"] == [0.1, 0.2, 0.3]
-    assert [w.ndim for w in call["wavs"]] == [1, 1, 1]
-    assert all(w.dtype == np.float32 for w in call["wavs"])
+    calls = fake_predictor.calls
+    assert len(calls) == 3
+    assert [c["assistant_prompts"] for c in calls] == [["What is your phone number?"], [""], [""]]
+    assert calls[0]["histories"] == [[{"assistant": "First question", "user": "earlier answer"}]]
+    assert [c["turn_durs_s"] for c in calls] == [[0.1], [0.2], [0.3]]
+    for call in calls:
+        assert call["partial_transcripts"] == [""]
+        assert call["srs"] == [16_000]
+        assert call["silences_s"] == [None]
+        assert len(call["wavs"]) == 1
+        assert call["wavs"][0].ndim == 1
+        assert call["wavs"][0].dtype == np.float32
     assert adapter.predict_batch([]) == []
 
 
@@ -108,22 +114,12 @@ def test_audio_only_variant_ignores_messages_and_has_distinct_adapter_id(
 ) -> None:
     adapter = IssenEotAudioOnlyAdapter(revision="abc123")
     assert adapter.display_name == "ISSEN-EOT (audio-only)"
-    assert adapter.adapter_id == "isseninc/issen-eot-abc123-audio-only"
+    assert adapter.adapter_id == "isseninc/issen-eot-abc123-isolated-audio-only"
     assert adapter.use_context is False
     assert getattr(adapter, "score_point", None) is None
 
     adapter.predict_batch([_item(1600, [{"role": "assistant", "content": "ignored"}])])
     assert fake_predictor.calls[0]["assistant_prompts"] == [""]
-
-
-def test_predict_batch_chunks_by_inference_batch_size(fake_predictor: _FakePredictor) -> None:
-    adapter = IssenEotAdapter(inference_batch_size=2)
-    items = [_item(1600 * (i + 1)) for i in range(5)]
-
-    scores = adapter.predict_batch(items)
-
-    assert len(scores) == 5
-    assert [len(call["wavs"]) for call in fake_predictor.calls] == [2, 2, 1]
 
 
 def test_resamples_non_16k_and_trims_to_max_audio_sec(fake_predictor: _FakePredictor) -> None:
@@ -145,17 +141,6 @@ def test_rejects_invalid_sample_rate(fake_predictor: _FakePredictor) -> None:
 def test_rejects_invalid_max_audio_sec_before_loading(max_audio_sec: float) -> None:
     with pytest.raises(ValueError, match="max_audio_sec"):
         IssenEotAdapter(max_audio_sec=max_audio_sec)
-
-
-@pytest.mark.parametrize("silence_s", [-0.1, float("nan"), float("inf")])
-def test_rejects_invalid_silence_s_before_loading(silence_s: float) -> None:
-    with pytest.raises(ValueError, match="silence_s"):
-        IssenEotAdapter(silence_s=silence_s)
-
-
-def test_rejects_non_positive_inference_batch_size() -> None:
-    with pytest.raises(ValueError, match="inference_batch_size"):
-        IssenEotAdapter(inference_batch_size=0)
 
 
 def test_supports_all_benchmark_languages(fake_predictor: _FakePredictor) -> None:
@@ -293,3 +278,86 @@ def test_cli_predict_smoke_writes_causal_predictions_and_manifest(
     assert manifest["display_name"] == "ISSEN-EOT"
     assert manifest["model"]["max_audio_sec"] == 15.0
     assert "score_point" not in manifest
+
+
+def test_streaming_uses_elapsed_silence_and_resets_between_pauses(fake_predictor):
+    adapter = IssenEotStreamingAdapter()
+    row = {
+        **_item(48_000, [{"role": "assistant", "content": "Last question"}]),
+        "id": "sample",
+        "language": "en",
+        "words": [{"word": "hidden", "end": 0.1}],
+        "silence_spans": [
+            {"start": 0.1, "end": 0.299, "label": "hold"},
+            {"start": 0.4, "end": 1.8, "label": "hold"},
+            {"start": 2.0, "end": 2.4, "label": "hold"},
+        ],
+    }
+    result = adapter.predict_turn(row, inference_interval=0.1)
+    calls = fake_predictor.calls
+    assert [c["silences_s"][0] for c in calls] == [0.2, 0.4, 0.6, 0.8, 1.0, 0.2, 0.4]
+    assert [c["turn_durs_s"][0] for c in calls] == [0.6, 0.8, 1.0, 1.2, 1.4, 2.2, 2.4]
+    assert all(c["assistant_prompts"] == ["Last question"] and c["partial_transcripts"] == [""] for c in calls)
+    assert [event["timestamp"] for event in result["events"]] == [0.6, 0.8, 1.0, 1.2, 1.4, 2.2, 2.4]
+    scores = {point["timestamp"]: point["p_eot"] for point in result["prediction_rows"]}
+    assert scores[0.299] == scores[0.5] == scores[2.1] == 0.0
+    assert scores[0.6] == scores[0.7] == pytest.approx(1 / (1 + math.exp(-5)))
+    assert scores[0.8] == pytest.approx(1 / (1 + math.exp(-7.3)))
+    assert scores[1.4] == scores[1.8]
+    # An explicitly annotated hold can be the final span in v1.1.
+    assert result["prediction_rows"][-1]["label"] == "hold"
+
+
+def test_streaming_score_does_not_depend_on_future_audio_or_annotations(fake_predictor):
+    adapter = IssenEotStreamingAdapter(max_audio_sec=1)
+    row = {
+        **_item(48_000),
+        "id": "prefix",
+        "language": "en",
+        "silence_spans": [{"start": 1.0, "end": 1.25, "label": "hold"}],
+    }
+    first = adapter.predict_turn(row, inference_interval=0.1)
+    row["audio"]["array"][19_200:] = -1
+    row["silence_spans"] = [{"start": 1.0, "end": 2.0, "label": "eot"}]
+    row["words"] = [{"word": "future", "end": 1.9}]
+    second = adapter.predict_turn(row, inference_interval=0.1)
+    assert first["events"] == second["events"][:1]
+    assert fake_predictor.calls[1]["turn_durs_s"] == [1.2]
+    assert fake_predictor.calls[1]["wavs"][0].shape == (16_000,)
+    np.testing.assert_array_equal(fake_predictor.calls[1]["wavs"][0], np.ones(16_000))
+    assert fake_predictor.calls[1]["partial_transcripts"] == [""]
+
+
+def test_streaming_cli_writes_all_spans_and_accepts_default_reporting_grid(tmp_path, monkeypatch, fake_predictor):
+    import pandas as pd
+
+    from eot_harness.cli import _run_predict_streaming, build_parser
+    from eot_harness.modal_runner import (
+        _read_prediction_payload,
+        _write_prediction_payload,
+    )
+
+    row = {
+        **_item(16_000),
+        "id": "short",
+        "language": "en",
+        "silence_spans": [{"start": 0.1, "end": 0.2}, {"start": 0.3, "end": 0.5, "label": "hold"}],
+    }
+    monkeypatch.setattr("eot_harness.cli.load_hf_dataset", lambda *args, **kwargs: [row])
+    args = build_parser().parse_args([
+        "predict-streaming", "--path", "test/issen", "--name", "all",
+        "--adapter", "eot_harness.issen_eot_adapter:IssenEotStreamingAdapter",
+        "--output-dir", str(tmp_path),
+    ])
+    run_dir = _run_predict_streaming(args)[0]
+    predictions = pd.read_parquet(run_dir / "predictions.parquet")
+    assert predictions["label"].tolist() == ["hold"] * 5
+    assert predictions["timestamp"].tolist() == pytest.approx([0.1, 0.2, 0.3, 0.4, 0.5])
+    assert predictions["p_eot"].tolist()[:4] == [0.0] * 4
+    assert predictions["p_eot"].iloc[-1] > 0
+    manifest = json.loads((run_dir / "manifest.json").read_text())
+    assert manifest["streaming"] and "score_point" not in manifest
+    payload = _read_prediction_payload(tmp_path, run_dir)
+    restored = _write_prediction_payload(payload, tmp_path / "restored")[0]
+    for filename in ("predictions.parquet", "manifest.json", "events.parquet", "summary.json"):
+        assert (run_dir / filename).read_bytes() == (restored / filename).read_bytes()

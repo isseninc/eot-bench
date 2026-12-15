@@ -7,28 +7,20 @@ from typing import Any
 
 import numpy as np
 
+from .io import decode_audio, iter_transformed_row
 from .languages import supports_any_benchmark_language
-from .streaming_stt import SAMPLE_RATE, resample_audio
+from .streaming_stt import SAMPLE_RATE, build_event_prediction_rows, resample_audio
 
 DEFAULT_MODEL_ID = "isseninc/issen-eot"
 DEFAULT_REVISION = "ec7edd4ec63ca6b5feed00bef7aa7785530a5513"
 DEFAULT_MAX_AUDIO_SEC = 15.0
-DEFAULT_SILENCE_S = 0.3
-DEFAULT_INFERENCE_BATCH_SIZE = 16
+# The same pause schedule and logit adjustment for every language.
+PAUSE_CHECKS_S = (0.2, 0.4, 0.6, 0.8, 1.0)
+LOGIT_GAIN_PER_SECOND = 1.5
 
 
-class IssenEotAdapter:
-    """Score causal user audio and preceding agent text with ISSEN-EOT.
-
-    ISSEN-EOT is an Apache-2.0 1.7B end-of-turn model built on
-    ``Qwen/Qwen3-ASR-1.7B``. It takes up to 15 seconds of 16 kHz mono audio
-    and the last assistant message from ``messages`` in a single forward pass,
-    never reading the words of the turn under judgement. Continuous
-    probabilities are returned without thresholding so the harness policy
-    sweep operates over the full score trace.
-    """
-
-    display_name = "ISSEN-EOT"
+class _IssenEot:
+    use_context = True
 
     def __init__(
         self,
@@ -36,33 +28,16 @@ class IssenEotAdapter:
         model_id: str = DEFAULT_MODEL_ID,
         revision: str | None = DEFAULT_REVISION,
         max_audio_sec: float = DEFAULT_MAX_AUDIO_SEC,
-        silence_s: float | None = DEFAULT_SILENCE_S,
-        use_context: bool = True,
-        inference_batch_size: int = DEFAULT_INFERENCE_BATCH_SIZE,
         device: str | None = None,
         cache_dir: str | None = None,
     ) -> None:
         self.model_id = model_id
         self.revision = revision
         self.max_audio_sec = float(max_audio_sec)
-        if not math.isfinite(self.max_audio_sec) or self.max_audio_sec <= 0.0:
+        if not math.isfinite(self.max_audio_sec) or self.max_audio_sec <= 0:
             raise ValueError("ISSEN-EOT max_audio_sec must be finite and positive.")
-
-        if silence_s is not None:
-            silence_val = float(silence_s)
-            if not math.isfinite(silence_val) or silence_val < 0.0:
-                raise ValueError("ISSEN-EOT silence_s must be finite and non-negative.")
-            self.silence_s: float | None = silence_val
-        else:
-            self.silence_s = None
-
-        self.inference_batch_size = int(inference_batch_size)
-        if self.inference_batch_size <= 0:
-            raise ValueError("ISSEN-EOT inference_batch_size must be positive.")
-
-        self.use_context = bool(use_context)
         base_id = f"{model_id}-{revision}" if revision else model_id
-        self.adapter_id = base_id if self.use_context else f"{base_id}-audio-only"
+        self.adapter_id = f"{base_id}-isolated" if self.use_context else f"{base_id}-isolated-audio-only"
         self.predictor = _load_issen_eot_predictor(
             model_id=model_id,
             revision=revision,
@@ -73,64 +48,85 @@ class IssenEotAdapter:
     def supports_language(self, lang_code: str) -> bool:
         return supports_any_benchmark_language(lang_code)
 
-    def predict_batch(self, batch: list[dict[str, Any]]) -> list[float]:
-        if not batch:
-            return []
+    def _logit(self, audio: dict, messages: list[dict], silence_s: float | None) -> float:
+        wav = _mono_16k(audio, max_audio_sec=self.max_audio_sec)
+        prompt, history = _extract_context(messages) if self.use_context else ("", [])
+        # Qwen ASR 0.0.6 calls the audio tower separately for each clip. The
+        # pinned predictor retains only the last hook output, so isolate calls.
+        logits = self.predictor.predict_batch_logits(
+            wavs=[wav],
+            srs=[SAMPLE_RATE],
+            assistant_prompts=[prompt],
+            histories=[history],
+            turn_durs_s=[round(len(audio["array"]) / int(audio["sampling_rate"]), 1)],
+            silences_s=[silence_s],
+            meta_tags=[""],
+            partial_transcripts=[""],
+        )
+        return float(logits[0])
 
-        wavs = [_mono_16k(item["audio"], max_audio_sec=self.max_audio_sec) for item in batch]
-        prompts = [
-            _last_assistant_message(item.get("messages") or []) if self.use_context else ""
-            for item in batch
-        ]
-        turn_durs = [round(len(wav) / float(SAMPLE_RATE), 1) for wav in wavs]
 
-        scores: list[float] = []
-        step = self.inference_batch_size
-        for start in range(0, len(wavs), step):
-            chunk_wavs = wavs[start : start + step]
-            chunk_prompts = prompts[start : start + step]
-            chunk_durs = turn_durs[start : start + step]
-            n = len(chunk_wavs)
-            logits = self.predictor.predict_batch_logits(
-                wavs=chunk_wavs,
-                srs=[SAMPLE_RATE] * n,
-                assistant_prompts=chunk_prompts,
-                histories=[[] for _ in range(n)],
-                turn_durs_s=chunk_durs,
-                silences_s=[self.silence_s] * n,
-                meta_tags=[""] * n,
-                partial_transcripts=[""] * n,
-            )
-            scores.extend(_sigmoid(float(z)) for z in logits)
-        return scores
+class IssenEotAdapter(_IssenEot):
+    """Unadjusted probabilities for the standard causal prefix interface."""
+
+    display_name = "ISSEN-EOT"
+
+    def predict_batch(self, batch: list[dict]) -> list[float]:
+        # The prefix interface does not supply a silence clock.
+        return [_sigmoid(self._logit(item["audio"], item.get("messages") or [], None)) for item in batch]
 
 
 class IssenEotAudioOnlyAdapter(IssenEotAdapter):
-    """Score causal user audio with ISSEN-EOT without agent text context."""
-
     display_name = "ISSEN-EOT (audio-only)"
+    use_context = False
 
-    def __init__(
-        self,
-        *,
-        model_id: str = DEFAULT_MODEL_ID,
-        revision: str | None = DEFAULT_REVISION,
-        max_audio_sec: float = DEFAULT_MAX_AUDIO_SEC,
-        silence_s: float | None = DEFAULT_SILENCE_S,
-        inference_batch_size: int = DEFAULT_INFERENCE_BATCH_SIZE,
-        device: str | None = None,
-        cache_dir: str | None = None,
-    ) -> None:
-        super().__init__(
-            model_id=model_id,
-            revision=revision,
-            max_audio_sec=max_audio_sec,
-            silence_s=silence_s,
-            use_context=False,
-            inference_batch_size=inference_batch_size,
-            device=device,
-            cache_dir=cache_dir,
-        )
+
+class IssenEotStreamingAdapter(_IssenEot):
+    """ISSEN-EOT with a fixed elapsed-silence adjustment on the harness pause clock."""
+
+    display_name = "ISSEN-EOT (streaming)"
+    concurrency = 1
+
+    def predict_turn(self, row: dict, *, inference_interval: float) -> dict:
+        samples, sr = decode_audio(row["audio"])
+        # The harness slices each causal prefix. Only completed 200 ms ticks
+        # trigger inference, never a partial tick at the end of a span.
+        turn = {**row, "audio": {"array": samples, "sampling_rate": sr}, "words": []}
+        events = []
+        for point in iter_transformed_row(turn, inference_interval=PAUSE_CHECKS_S[0]):
+            silence_s = point["silence_dur"]
+            if silence_s not in PAUSE_CHECKS_S:
+                continue
+            logit = self._logit(point["audio"], point["messages"], silence_s)
+            offset = LOGIT_GAIN_PER_SECOND * (silence_s - PAUSE_CHECKS_S[0])
+            events.append({"timestamp": point["timestamp"], "p_eot": _sigmoid(logit + offset)})
+
+        # Hold each update until the next one, resetting to zero at each pause.
+        return {
+            "id": row["id"],
+            "audio_sec": len(samples) / sr,
+            "events": events,
+            "prediction_rows": build_event_prediction_rows(row, events, inference_interval=inference_interval),
+        }
+
+
+def _extract_context(messages: list[dict]) -> tuple[str, list[dict[str, str]]]:
+    """Exclude all current-turn words and keep the four preceding exchanges."""
+    history: list[dict[str, str]] = []
+    prompt = ""
+    user = ""
+    for message in messages:
+        content = str(message.get("content") or "").strip()
+        if not content:
+            continue
+        role = str(message.get("role", "")).strip()
+        if role == "assistant":
+            if prompt or user:
+                history.append({"assistant": prompt, "user": user})
+            prompt, user = content, ""
+        elif role == "user":
+            user = f"{user} {content}".strip()
+    return prompt, history[-4:]
 
 
 def _mono_16k(audio: dict[str, Any], *, max_audio_sec: float) -> np.ndarray:
@@ -138,21 +134,14 @@ def _mono_16k(audio: dict[str, Any], *, max_audio_sec: float) -> np.ndarray:
     if sample_rate <= 0:
         raise ValueError("ISSEN-EOT audio sampling_rate must be positive.")
     arr = np.asarray(audio["array"], dtype=np.float32)
-    max_input_samples = int(math.ceil(max_audio_sec * sample_rate))
+    max_input_samples = math.ceil(max_audio_sec * sample_rate)
     if len(arr) > max_input_samples:
         arr = arr[-max_input_samples:]
     wav = resample_audio(arr, sample_rate, SAMPLE_RATE)
-    max_output_samples = int(round(max_audio_sec * SAMPLE_RATE))
+    max_output_samples = round(max_audio_sec * SAMPLE_RATE)
     if len(wav) > max_output_samples:
         wav = wav[-max_output_samples:]
     return wav
-
-
-def _last_assistant_message(messages: list[dict[str, Any]]) -> str:
-    for message in reversed(messages):
-        if str(message.get("role", "")).strip() == "assistant":
-            return str(message.get("content") or "").strip()
-    return ""
 
 
 def _sigmoid(logit: float) -> float:
